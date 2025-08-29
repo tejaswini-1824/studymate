@@ -1,0 +1,162 @@
+import streamlit as st
+import fitz # PyMuPDF
+from sentence_transformers import SentenceTransformer
+from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
+import faiss
+import numpy as np
+import torch
+import os
+
+# --- Configuration ---
+# You might need to adjust the model names based on your choice and system capabilities
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+QA_MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.2" # Or a smaller model for CPU, or API endpoint
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 50
+
+# --- Initialize Models (Cached for Performance) ---
+@st.cache_resource
+def load_embedding_model():
+    return SentenceTransformer(EMBEDDING_MODEL_NAME)
+
+@st.cache_resource
+def load_qa_model():
+    # For Mistral-7B-Instruct-v0.2 (requires significant VRAM, or use CPU with slower inference)
+    # Consider a smaller model like 'distilbert/distilbert-base-uncased-distilled-squad' for CPU-only
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(QA_MODEL_NAME)
+        model = AutoModelForCausalLM.from_pretrained(
+            QA_MODEL_NAME,
+            torch_dtype=torch.bfloat16, # or torch.float16 for GPUs
+            device_map="auto", # Automatically map to GPU if available
+            load_in_8bit=True # or load_in_4bit=True for less VRAM, but slower
+        )
+        return tokenizer, model
+    except Exception as e:
+        st.error(f"Error loading QA model: {e}. Try a smaller model or ensure sufficient resources.")
+        st.info("Example for a smaller, CPU-friendly QA model: 'distilbert/distilbert-base-uncased-distilled-squad'")
+        # Fallback to a simpler pipeline if complex model fails
+        return None, None # Indicate failure to load advanced model
+
+@st.cache_resource
+def load_simple_qa_pipeline():
+    # This is a good fallback for CPU-only or lower-resource systems
+    return pipeline("question-answering", model="distilbert-base-cased-distilled-squad")
+
+
+# --- PDF Processing Functions ---
+def extract_text_from_pdf(uploaded_file):
+    doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
+    text = ""
+    for page in doc:
+        text += page.get_text()
+    return text
+
+def chunk_text(text, chunk_size, chunk_overlap):
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunk = text[start:end]
+        chunks.append(chunk)
+        if end >= len(text):
+            break
+        start += chunk_size - chunk_overlap
+    return chunks
+
+# --- Streamlit UI ---
+st.title("📚 StudyMate: AI-Powered PDF Q&A System")
+st.markdown("Upload your study PDF and ask questions!")
+
+uploaded_file = st.file_uploader("Choose a PDF file", type="pdf")
+
+if "vector_store" not in st.session_state:
+    st.session_state.vector_store = None
+if "document_chunks" not in st.session_state:
+    st.session_state.document_chunks = []
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if uploaded_file is not None and st.session_state.vector_store is None:
+    with st.spinner("Processing PDF and creating knowledge base..."):
+        pdf_text = extract_text_from_pdf(uploaded_file)
+        st.session_state.document_chunks = chunk_text(pdf_text, CHUNK_SIZE, CHUNK_OVERLAP)
+
+        if st.session_state.document_chunks:
+            embedding_model = load_embedding_model()
+            chunk_embeddings = embedding_model.encode(st.session_state.document_chunks, show_progress_bar=True)
+            st.session_state.vector_store = faiss.IndexFlatL2(chunk_embeddings.shape[1])
+            st.session_state.vector_store.add(np.array(chunk_embeddings).astype('float32'))
+            st.session_state.messages.append({"role": "assistant", "content": "PDF processed! You can now ask questions."})
+        else:
+            st.session_state.messages.append({"role": "assistant", "content": "Could not extract text from PDF. Please try another file."})
+
+# Display chat messages
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+# Chat input
+if prompt := st.chat_input("Ask a question about the PDF..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    if st.session_state.vector_store:
+        with st.chat_message("assistant"):
+            with st.spinner("Finding relevant information and generating answer..."):
+                # Retrieve relevant chunks
+                embedding_model = load_embedding_model()
+                question_embedding = embedding_model.encode([prompt]).astype('float32')
+                D, I = st.session_state.vector_store.search(question_embedding, k=3) # Retrieve top 3 chunks
+
+                retrieved_chunks = [st.session_state.document_chunks[i] for i in I[0]]
+                context = "\n".join(retrieved_chunks)
+
+                tokenizer, qa_model = load_qa_model()
+                simple_qa_pipeline = None
+                if tokenizer is None: # If advanced model failed to load
+                    simple_qa_pipeline = load_simple_qa_pipeline()
+
+                answer = "Sorry, I couldn't find an answer in the document."
+                if simple_qa_pipeline:
+                    try:
+                        result = simple_qa_pipeline(question=prompt, context=context)
+                        answer = result['answer']
+                    except Exception as e:
+                        answer = f"Error generating answer with simple QA: {e}"
+                elif qa_model:
+                    try:
+                        # Prepare prompt for instruction-tuned models like Mistral
+                        # This is a common pattern for "Instruct" models
+                        messages = [
+                            {"role": "system", "content": "You are a helpful study assistant. Answer the question based only on the provided context. If the answer is not in the context, state that you don't know."},
+                            {"role": "user", "content": f"Context: {context}\n\nQuestion: {prompt}\n\nAnswer:"}
+                        ]
+                        model_input = tokenizer.apply_chat_template(messages, return_tensors="pt").to(qa_model.device)
+                        output = qa_model.generate(
+                            model_input,
+                            max_new_tokens=200,
+                            do_sample=True,
+                            temperature=0.7,
+                            top_k=50,
+                            top_p=0.95
+                        )
+                        # Decode the output, skipping the input prompt
+                        decoded_output = tokenizer.decode(output[0], skip_special_tokens=True)
+                        # Extract only the assistant's answer
+                        answer_start_tag = messages[1]["content"] + "\n\nAnswer:"
+                        if answer_start_tag in decoded_output:
+                            answer = decoded_output.split(answer_start_tag)[-1].strip()
+                        else:
+                            answer = decoded_output.strip() # Fallback
+
+                    except Exception as e:
+                        answer = f"Error generating answer with advanced QA model: {e}. Please try again or simplify your question."
+                else:
+                    answer = "QA model failed to load. Please check console for errors or try a simpler model."
+
+                st.markdown(answer)
+                st.session_state.messages.append({"role": "assistant", "content": answer})
+    else:
+        st.session_state.messages.append({"role": "assistant", "content": "Please upload a PDF first."})
